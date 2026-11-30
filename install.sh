@@ -76,10 +76,16 @@ for a in $ASSETS; do
        -o "$D/$a" "$(asset_url "$a")" || die "download failed: $a (retry later or use --url mirror)"
 done
 
-# --- integrity: verify EVERYTHING against SHA256SUMS ----------------------------
-( cd "$D" && sha256sum -c SHA256SUMS >/dev/null ) || die "SHA256SUMS mismatch — corrupt or MITM'd download, refusing"
-log "integrity verified (5/5 assets)"
-grep -q "\"xray-linux-$A\"" "$D/meta.json" || die "meta.json has no $A build"
+# --- integrity: verify THIS ARCH assets against SHA256SUMS, cross-check meta.json ---
+# SHA256SUMS lists every arch in the release; we downloaded only ours. Targeted check
+# + meta.json cross-check (two independent manifests must agree on each binary's hash).
+( cd "$D" && grep "linux-$A\$" SHA256SUMS > sums-$A && sha256sum -c sums-$A >/dev/null ) \
+  || die "SHA256SUMS mismatch — corrupt or MITM'd download, refusing"
+for f in xray-linux-$A keegate-linux-$A keegated-linux-$A; do
+  sh=$(awk -v n="$f" '$2==n{print $1}' "$D/SHA256SUMS")
+  grep -q "\"$f\": *\"$sh\"" "$D/meta.json" || die "meta.json disagrees with SHA256SUMS on $f — refusing"
+done
+log "integrity verified (3 binaries, SHA256SUMS x meta.json cross-check)"
 
 if [ "$DRY" = 1 ]; then
   log "dry-run: all good — arch $A, tag $TAG, downloads verified; nothing installed"
