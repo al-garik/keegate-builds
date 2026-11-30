@@ -10,6 +10,8 @@ on:
       keegate_ref: { description: 'keegate source ref', required: false, default: 'main' }
   push:
     tags: ['v*']
+  repository_dispatch:
+    types: [gate-refresh]   # source repo push → rebuild channel (keegate_ref=main, latest core tag)
   schedule:
     - cron: '23 3 * * 1'   # weekly: auto-discover new paired upstream tags
 
@@ -56,6 +58,15 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "XT=${{ inputs.xray_tag }}" >> "$GITHUB_OUTPUT"
             echo "REF=${{ inputs.keegate_ref }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            # gate-refresh: source repo changed, core did not — rebuild the
+            # same channel set against the newest core release tag. Resolve
+            # via the releases/latest 302 (no API budget burned).
+            XT=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+              "https://github.com/$SOURCE_OWNER/keegate-builds/releases/latest" | sed 's#.*/tag/##')
+            [ -n "$XT" ] || { echo "::error::no existing release to refresh"; exit 1; }
+            echo "XT=$XT" >> "$GITHUB_OUTPUT"
+            echo "REF=main" >> "$GITHUB_OUTPUT"
           else
             echo "XT=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "REF=main" >> "$GITHUB_OUTPUT"
@@ -93,6 +104,7 @@ jobs:
         run: go test ./internal/... && go vet ./...
 
       - name: cross-builds
+        id: cross
         working-directory: src
         env:
           XT: '${{ steps.tag.outputs.XT }}'
@@ -101,6 +113,7 @@ jobs:
           DATE=$(git -C ../core log -1 --format=%cd --date=format:%Y%m%d)
           GC=$(git rev-parse --short=12 HEAD)
           [ -n "$(git status --porcelain)" ] && GC="$GC-dirty"
+          echo "GC=$GC" >> "$GITHUB_OUTPUT"
           TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           mkdir -p out
           for A in arm64 mipsle arm7; do
@@ -127,12 +140,13 @@ jobs:
         working-directory: src/out
         env:
           XT: '${{ steps.tag.outputs.XT }}'
+          GC: '${{ steps.cross.outputs.GC }}'
         run: |
           sha256sum xray-linux-* keegate-linux-* keegated-linux-* > SHA256SUMS
           XC=$(git -C ../../core rev-parse HEAD | cut -c1-12)
           DATE=$(git -C ../../core log -1 --format=%cd --date=format:%Y%m%d)
           GOVER=$(go version | sed -E 's/go version (go[0-9.]+).*/\1/')
-          { printf '{\n  "tag": "%s",\n  "commit": "%s",\n  "date": "%s",\n  "go": "%s",\n  "files": {\n' "$XT" "$XC" "$DATE" "$GOVER"
+          { printf '{\n  "tag": "%s",\n  "commit": "%s",\n  "keegate": "%s",\n  "date": "%s",\n  "go": "%s",\n  "files": {\n' "$XT" "$XC" "$GC" "$DATE" "$GOVER"
             awk '{printf "    \"%s\": \"%s\",\n", $2, $1}' SHA256SUMS | sed '$ s/,$//'
             printf '  }\n}\n'; } > meta.json
           cat meta.json
