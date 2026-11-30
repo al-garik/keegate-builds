@@ -1,0 +1,109 @@
+#!/bin/sh
+# S05keegate — keegated Supervisor init script (Entware rc.func-style, busybox
+# POSIX sh). Alphabetically lands between S05crond and S99xrayguiv4; NDM's
+# rc.load runs /opt/etc/init.d/S??* at boot after the entware mount.
+#
+# stop semantics (spec §2): daemon SIGTERM (it removes /tmp/keegate_ready on
+# exit) + fw-teardown (own-tagged rules, own chains, fwmark rule, table 111).
+# xray itself is NEVER stopped here — restart-of-core is UI-button territory.
+
+DAEMON=/opt/bin/keegated
+PIDFILE=/var/run/keegated.pid
+CONF=/opt/etc/keegate/keegated.conf
+LOGDIR=/opt/var/log/keegate
+
+[ -f "$CONF" ] && . "$CONF"
+# DAEMON_ARGS machine profile; prod defaults need none, lab overrides via CONF.
+START_AT_BOOT=${START_AT_BOOT:-1}
+
+pid() {
+	[ -f "$PIDFILE" ] || return 1
+	p=$(cat "$PIDFILE" 2>/dev/null)
+	[ -n "$p" ] && [ -d "/proc/$p" ] || return 1
+	echo "$p"
+}
+
+start() {
+	if pid >/dev/null; then
+		echo "keegated already running (pid $(pid))"
+		return 0
+	fi
+	mkdir -p "$LOGDIR" /opt/var/keegate
+	# Force-clear stale fw lock: leaves from shutdown race or NDM contention
+	# during the same-boot window block acquireLockHold in runBounded.
+	rm -rf /tmp/fw.lock.d
+	# single-flight start guard (reboot drill 22.10: rc.d and the */5 guardian
+	# cron raced in the same second and launched 2-3 daemons; the daemon-side
+	# flock now refuses the extras, this lock keeps their spawn — and their
+	# duplicate boot logs — out of daemon.log entirely):
+	SL=/var/run/keegated.start.lock.d
+	if ! mkdir "$SL" 2>/dev/null; then
+		i=0
+		while [ $i -lt 10 ]; do
+			sleep 1
+			if pid >/dev/null; then
+				echo "keegated up via concurrent start (pid $(pid))"
+				return 0
+			fi
+			i=$((i + 1))
+		done
+		rm -rf "$SL" # holder died without landing a daemon — take over once
+		mkdir "$SL" 2>/dev/null || { echo "start guard stuck"; return 1; }
+	fi
+	# detached via subshell + full redirection (busybox has no nohup; the
+	# daemon double-checks its own pidfile, so races are refused cleanly)
+	sh -c "$DAEMON $DAEMON_ARGS >>$LOGDIR/daemon.log 2>&1 &"
+	sleep 2
+	rm -rf "$SL"
+	if pid >/dev/null; then
+		echo "keegated started (pid $(pid))"
+	else
+		echo "keegated FAILED to start — see $LOGDIR/daemon.log"
+		return 1
+	fi
+}
+
+stop() {
+	p=$(pid) || { echo "keegated not running"; return 0; }
+	kill -TERM "$p" 2>/dev/null
+	i=0
+	while [ -d "/proc/$p" ] && [ $i -lt 15 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ -d "/proc/$p" ]; then
+		echo "keegated ignored SIGTERM (pid $p) — NOT force-killing"
+		return 1
+	fi
+	# clean handover: remove our interception state (teardown is tag-scoped for
+	# rules BUT also removes the shared fwmark rule/table 111 — while shadowing
+	# (no ready gate present) those objects belong to the incumbent xkeen, and
+	# tearing them down silently breaks UDP/TPROXY flows (observed 30.11.2026).
+	if [ -f /tmp/keegate_ready ] || [ -n "$(iptables-save 2>/dev/null | grep keegate_rule)" ]; then
+		/opt/bin/keegate fw-teardown -desired /opt/var/keegate/desired.json \
+			>>"$LOGDIR/daemon.log" 2>&1
+		echo "keegated stopped, fw state torn down"
+	else
+		echo "keegated stopped (shadow: fw state was not ours — teardown skipped)"
+	fi
+}
+
+status() {
+	if p=$(pid); then
+		echo "keegated running (pid $p)"
+		return 0
+	fi
+	echo "keegated not running"
+	return 3
+}
+
+case "$1" in
+	start)   start ;;
+	stop)    stop ;;
+	restart) stop; start ;;
+	status)  status ;;
+	*)
+		echo "usage: $0 {start|stop|restart|status}"
+		exit 2
+		;;
+esac

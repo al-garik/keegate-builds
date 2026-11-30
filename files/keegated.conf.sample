@@ -1,0 +1,4 @@
+# keegated.conf.sample — DAEMON_ARGS for a production-profile Keenetic router.
+# Sourced by /opt/etc/init.d/S05keegate. Machine overrides (lab, different
+# confdir/api ports) belong here, one file, no code forks.
+DAEMON_ARGS="-enable -shadow=false -http=0.0.0.0:9090 -allow-restart -api-token-file /opt/etc/keegate/api_token"
