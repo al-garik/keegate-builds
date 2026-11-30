@@ -1,0 +1,146 @@
+name: paired-release
+# Paired build: xray-core @tag + keegate/keegated compiled against that pin.
+# Mirrors ops/build-core.sh + ops/build-gate.sh of the keegate repo exactly:
+# CGO_ENABLED=0 static builds, ldflags stamps, SHA256SUMS + meta.json manifests.
+# Requires repo secret GH_SOURCE_PAT: read on the keegate source repo, write on releases here.
+on:
+  workflow_dispatch:
+    inputs:
+      xray_tag:   { description: 'XTLS/Xray-core tag (e.g. v26.11.9)', required: true }
+      keegate_ref: { description: 'keegate source ref', required: false, default: 'main' }
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '23 3 * * 1'   # weekly: auto-discover new paired upstream tags
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_OWNER: al-garik
+  SOURCE_REPO: keegate
+
+jobs:
+  discover:
+    # tag-push/dispatch pass through; the schedule leg only acts when the
+    # LATEST XTLS release commit equals some keegate ref's go.mod pin AND no
+    # release exists here yet — then it pushes the tag here, which triggers build.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    outputs: { skip: 'false' }
+    steps: [{ run: echo passthrough }]
+  discover-schedule:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
+        run: |
+          XT=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
+          XC=$(gh api repos/XTLS/Xray-core/git/ref/tags/$XT --jq .object.sha | cut -c1-12)
+          gh repo clone $SOURCE_OWNER/$SOURCE_REPO src -- --depth 50
+          PC=$(grep 'github.com/xtls/xray-core v' src/go.mod | head -1 | sed -E 's/.*-([0-9a-f]{12}).*/\1/')
+          if [ "$XC" = "$PC" ] && ! gh release view "$XT" >/dev/null 2>&1; then
+            git tag "$XT" && git push origin "$XT"   # triggers the build leg
+          fi
+  build:
+    needs: [discover, discover-schedule]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: resolve tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "XT=${{ inputs.xray_tag }}" >> "$GITHUB_OUTPUT"
+            echo "REF=${{ inputs.keegate_ref }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "XT=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "REF=main" >> "$GITHUB_OUTPUT"
+          fi
+
+      - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
+        run: gh repo clone $SOURCE_OWNER/$SOURCE_REPO src -- --depth 100 && git -C src checkout "${{ steps.tag.outputs.REF }}"
+
+      - uses: actions/checkout@v4
+        with: { repository: XTLS/Xray-core, ref: '${{ steps.tag.outputs.XT }}', path: core }
+
+      - uses: actions/setup-go@v5
+        with: { go-version-file: 'src/go.mod', cache-dependency-path: 'src/go.sum' }
+
+      - name: paired gate (pin commit of source go.mod == tag commit)
+        working-directory: core
+        run: |
+          XC=$(git rev-parse HEAD | cut -c1-12)
+          cd ../src
+          # retarget pin to the exact tag being built (go get records the same commit)
+          go get github.com/xtls/xray-core@${{ steps.tag.outputs.XT }}
+          PC=$(grep 'github.com/xtls/xray-core v' go.mod | head -1 | sed -E 's/.*-([0-9a-f]{12}).*/\1/')
+          [ "$PC" = "$XC" ] || { echo "::error::not paired after retarget: pin=$PC tag=$XC"; exit 1; }
+          echo "core commit: $XC"
+
+      - name: tests gate (golden round-trip = config-semantics oracle)
+        working-directory: src
+        run: go test ./internal/... && go vet ./...
+
+      - name: build SPA (embedded assets)
+        working-directory: src
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq nodejs npm >/dev/null
+          (cd web && npm ci --no-audit --no-fund && npm run build)
+
+      - name: cross-builds
+        working-directory: src
+        env:
+          XT: '${{ steps.tag.outputs.XT }}'
+        run: |
+          COMMIT=$(git -C ../core rev-parse --short=12 HEAD)
+          DATE=$(git -C ../core log -1 --format=%cd --date=format:%Y%m%d)
+          GC=$(git rev-parse --short=12 HEAD)
+          [ -n "$(git status --porcelain)" ] && GC="$GC-dirty"
+          TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          mkdir -p out
+          for A in arm64 mipsle arm7; do
+            case $A in
+              mipsle) EXTRA="GOMIPS=softfloat"; COREARCH=mipsle ;;
+              arm7)   EXTRA="GOARM=5";          COREARCH=arm ;;
+              *)      EXTRA="";                  COREARCH=$A ;;
+            esac
+            ( cd ../core
+              env CGO_ENABLED=0 GOOS=linux GOARCH=$COREARCH $EXTRA \
+                go build -trimpath \
+                  -ldflags "-s -w -X github.com/xtls/xray-core/main.buildTag=$XT -X github.com/xtls/xray-core/main.buildCommit=$COMMIT -X github.com/xtls/xray-core/main.buildDate=$DATE" \
+                  -o ../src/out/xray-linux-$A ./main )
+            for BIN in keegate keegated; do
+              env CGO_ENABLED=0 GOOS=linux GOARCH=$COREARCH $EXTRA \
+                go build -trimpath -ldflags "-s -w -X main.buildTag=$XT-$GC -X main.buildTime=$TS" \
+                -o out/$BIN-linux-$A ./cmd/$BIN
+            done
+            file out/*-linux-$A | grep -v ELF && { echo "::error::non-ELF artifact for $A"; exit 1; }
+          done
+          ls -la out/
+
+      - name: manifests
+        working-directory: src/out
+        env:
+          XT: '${{ steps.tag.outputs.XT }}'
+        run: |
+          sha256sum xray-linux-* keegate-linux-* keegated-linux-* > SHA256SUMS
+          XC=$(git -C ../../core rev-parse HEAD | cut -c1-12)
+          DATE=$(git -C ../../core log -1 --format=%cd --date=format:%Y%m%d)
+          GOVER=$(go version | sed -E 's/go version (go[0-9.]+).*/\1/')
+          { printf '{\n  "tag": "%s",\n  "commit": "%s",\n  "date": "%s",\n  "go": "%s",\n  "files": {\n' "$XT" "$XC" "$DATE" "$GOVER"
+            awk '{printf "    \"%s\": \"%s\",\n", $2, $1}' SHA256SUMS | sed '$ s/,$//'
+            printf '  }\n}\n'; } > meta.json
+          cat meta.json
+
+      - name: publish release
+        env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
+        run: |
+          cd src/out
+          gh release create "${{ steps.tag.outputs.XT }}" --repo "$SOURCE_OWNER/keegate-builds" \
+            --title "keegate + xray ${{ steps.tag.outputs.XT }} (paired)" \
+            --notes "Paired build. arch map in meta.json; verify with sha256sum -c SHA256SUMS. Install: see README of this repo." \
+            --generate-notes xray-linux-* keegate-linux-* keegated-linux-* meta.json SHA256SUMS || \
+          gh release upload "${{ steps.tag.outputs.XT }}" xray-linux-* keegate-linux-* keegated-linux-* meta.json SHA256SUMS --clobber --repo "$SOURCE_OWNER/keegate-builds"
