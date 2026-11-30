@@ -33,13 +33,14 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
         run: |
           XT=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
           XC=$(gh api repos/XTLS/Xray-core/git/ref/tags/$XT --jq .object.sha | cut -c1-12)
           gh repo clone $SOURCE_OWNER/$SOURCE_REPO src -- --depth 50
           PC=$(grep 'github.com/xtls/xray-core v' src/go.mod | head -1 | sed -E 's/.*-([0-9a-f]{12}).*/\1/')
-          if [ "$XC" = "$PC" ] && ! gh release view "$XT" >/dev/null 2>&1; then
+          if [ "$XC" = "$PC" ] && ! gh release view "$XT" --repo $SOURCE_OWNER/keegate-builds >/dev/null 2>&1; then
             git tag "$XT" && git push origin "$XT"   # triggers the build leg
           fi
   build:
@@ -81,15 +82,15 @@ jobs:
           [ "$PC" = "$XC" ] || { echo "::error::not paired after retarget: pin=$PC tag=$XC"; exit 1; }
           echo "core commit: $XC"
 
-      - name: tests gate (golden round-trip = config-semantics oracle)
-        working-directory: src
-        run: go test ./internal/... && go vet ./...
-
-      - name: build SPA (embedded assets)
+      - name: build SPA (embedded assets, precedes vet)
         working-directory: src
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq nodejs npm >/dev/null
           (cd web && npm ci --no-audit --no-fund && npm run build)
+
+      - name: tests gate (golden round-trip = config-semantics oracle)
+        working-directory: src
+        run: go test ./internal/... && go vet ./...
 
       - name: cross-builds
         working-directory: src
