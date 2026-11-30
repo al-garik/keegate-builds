@@ -73,9 +73,10 @@ jobs:
         working-directory: core
         run: |
           XC=$(git rev-parse HEAD | cut -c1-12)
-          cd ../src
-          # retarget pin to the exact tag being built (go get records the same commit)
-          go get github.com/xtls/xray-core@${{ steps.tag.outputs.XT }}
+          FULL=$(git rev-parse HEAD)   # author's trick: go get by TAG is invalid semver
+          cd ../src                     # (major 26 needs /v26 path suffix); by SHA → pseudo-version
+          # retarget pin to the exact commit being built (same command as ops/retarget-core.sh)
+          go get github.com/xtls/xray-core@${FULL}
           PC=$(grep 'github.com/xtls/xray-core v' go.mod | head -1 | sed -E 's/.*-([0-9a-f]{12}).*/\1/')
           [ "$PC" = "$XC" ] || { echo "::error::not paired after retarget: pin=$PC tag=$XC"; exit 1; }
           echo "core commit: $XC"
