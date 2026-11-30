@@ -131,7 +131,7 @@ fi
 grep -q 'S05keegate status' "$D/cron" || \
   echo '*/5 * * * * /opt/etc/init.d/S05keegate status >/dev/null 2>&1 || /opt/etc/init.d/S05keegate start' >> "$D/cron"
 grep -q 'keegate update check' "$D/cron" || \
-  echo '17 5 * * * XRAYGH=1 /opt/bin/keegate update check >> /opt/var/log/keegate/update_check.log 2>&1' >> "$D/cron"
+  echo '17 5 * * * /opt/bin/keegate update check -github=${OWNER}/${REPO} >> /opt/var/log/keegate/update_check.log 2>&1' >> "$D/cron"
 crontab "$D/cron"
 log "cron: guardian+check ensured"
 
