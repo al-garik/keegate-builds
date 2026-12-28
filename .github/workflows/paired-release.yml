@@ -13,7 +13,7 @@ on:
   repository_dispatch:
     types: [gate-refresh]   # source repo push → rebuild channel (keegate_ref=main, latest core tag)
   schedule:
-    - cron: '23 3 * * 1'   # weekly: auto-discover new paired upstream tags
+    - cron: '23 3 * * *'   # daily: a new XTLS core tag activates a rebuild
 
 permissions:
   contents: write
@@ -24,9 +24,11 @@ env:
 
 jobs:
   discover:
-    # tag-push/dispatch pass through; the schedule leg only acts when the
-    # LATEST XTLS release commit equals some keegate ref's go.mod pin AND no
-    # release exists here yet — then it pushes the tag here, which triggers build.
+    # tag-push/dispatch pass through; the schedule leg acts whenever the
+    # LATEST XTLS release has no paired release here yet — it pushes the tag,
+    # which triggers build. No go.mod-pin precondition: the build leg
+    # retargets the pin to the built tag itself and the test suite is the
+    # gate (a semantic break fails there, no release ships).
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     outputs: { skip: 'false' }
@@ -39,12 +41,13 @@ jobs:
       - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
         run: |
           XT=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
-          XC=$(gh api repos/XTLS/Xray-core/git/ref/tags/$XT --jq .object.sha | cut -c1-12)
-          gh repo clone $SOURCE_OWNER/$SOURCE_REPO src -- --depth 50
-          PC=$(grep 'github.com/xtls/xray-core v' src/go.mod | head -1 | sed -E 's/.*-([0-9a-f]{12}).*/\1/')
-          if [ "$XC" = "$PC" ] && ! gh release view "$XT" --repo $SOURCE_OWNER/keegate-builds >/dev/null 2>&1; then
-            git tag "$XT" && git push origin "$XT"   # triggers the build leg
+          echo "latest XTLS core release: $XT"
+          if gh release view "$XT" --repo $SOURCE_OWNER/keegate-builds >/dev/null 2>&1; then
+            echo "paired release for $XT already published — nothing to do"
+            exit 0
           fi
+          echo "no paired release for $XT — pushing trigger tag to start the build leg"
+          git tag -f "$XT" && git push -f origin "$XT"   # triggers the build leg; -f makes a retry after a failed build idempotent
   build:
     needs: [discover, discover-schedule]
     if: always() && github.event_name != 'schedule'
