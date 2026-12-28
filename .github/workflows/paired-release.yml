@@ -25,10 +25,12 @@ env:
 jobs:
   discover:
     # tag-push/dispatch pass through; the schedule leg acts whenever the
-    # LATEST XTLS release has no paired release here yet — it pushes the tag,
+    # LATEST XTLS release has no paired release here — it pushes the tag,
     # which triggers build. No go.mod-pin precondition: the build leg
     # retargets the pin to the built tag itself and the test suite is the
-    # gate (a semantic break fails there, no release ships).
+    # gate (a semantic break fails there, no release ships). One attempt per
+    # (tag x source head), tracked in the annotated tag message; a newer
+    # source head auto-retries, so a fixed source self-heals the channel.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     outputs: { skip: 'false' }
@@ -41,13 +43,26 @@ jobs:
       - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
         run: |
           XT=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
-          echo "latest XTLS core release: $XT"
+          XTH=$(gh api repos/$SOURCE_OWNER/$SOURCE_REPO/commits/main --jq .sha)
+          echo "latest XTLS core release: $XT (source head: $XTH)"
           if gh release view "$XT" --repo $SOURCE_OWNER/keegate-builds >/dev/null 2>&1; then
             echo "paired release for $XT already published — nothing to do"
             exit 0
           fi
-          echo "no paired release for $XT — pushing trigger tag to start the build leg"
-          git tag -f "$XT" && git push -f origin "$XT"   # triggers the build leg; -f makes a retry after a failed build idempotent
+          # one build attempt per (tag x source head): the annotated tag message
+          # records the source commit the attempt was made against; a newer
+          # source head (e.g. the schema fix landed) makes the next poll retry.
+          TSHA=$(git ls-remote origin | awk -v r="refs/tags/$XT" '$2==r{print $1}')
+          if [ -n "$TSHA" ]; then
+            REC=$(gh api "repos/$SOURCE_OWNER/keegate-builds/git/tags/$TSHA" --jq .message 2>/dev/null || echo "lightweight")
+            if [ "$REC" = "source=$XTH" ]; then
+              echo "::warning::build for $XT already attempted against source $XTH and failed the gates — waiting for a source fix"
+              exit 0
+            fi
+            echo "tag $XT exists but source moved ($REC -> $XTH) — retrying the build"
+          fi
+          echo "pushing trigger tag to start the build leg"
+          git tag -f -a "$XT" -m "source=$XTH" && git push -f origin "$XT"   # triggers the build leg
   build:
     needs: [discover, discover-schedule]
     if: always() && github.event_name != 'schedule'
