@@ -75,7 +75,8 @@ jobs:
             -f tag="$XT" -f message="source=$XTH" -f object="$HEADSHA" -f type=commit \
             -f 'tagger[name]=keegate-agent' -f 'tagger[email]=keegate-agent@users.noreply.github.com' \
             -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --jq .sha)
-          gh api -X PUT "$BUILD/git/refs/tags/$XT" -f sha="$TAGSHA" -F force=true >/dev/null
+          gh api -X PUT "$BUILD/git/refs/tags/$XT" -f sha="$TAGSHA" -F force=true >/dev/null 2>&1 \
+            || gh api "$BUILD/git/refs" -f ref="refs/tags/$XT" -f sha="$TAGSHA" >/dev/null
   build:
     needs: [discover, discover-schedule]
     if: always() && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.poll == 'true')
