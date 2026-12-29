@@ -41,12 +41,12 @@ jobs:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.poll == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
         run: |
           XT='${{ inputs.xt_override }}'   # empty in production; rehearsal knob only
           XT=${XT:-$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)}
           XTH=$(gh api repos/$SOURCE_OWNER/$SOURCE_REPO/commits/main --jq .sha)
+          BUILD="repos/$SOURCE_OWNER/keegate-builds"
           echo "latest XTLS core release: $XT (source head: $XTH)"
           if gh release view "$XT" --repo $SOURCE_OWNER/keegate-builds >/dev/null 2>&1; then
             echo "paired release for $XT already published — nothing to do"
@@ -55,25 +55,27 @@ jobs:
           # one build attempt per (tag x source head): the annotated tag message
           # records the source commit the attempt was made against; a newer
           # source head (e.g. the schema fix landed) makes the next poll retry.
-          TSHA=$(git ls-remote origin | awk -v r="refs/tags/$XT" '$2==r{print $1}')
+          TSHA=$(gh api "$BUILD/git/ref/tags/$XT" --jq .object.sha 2>/dev/null || true)
           if [ -n "$TSHA" ]; then
-            REC=$(gh api "repos/$SOURCE_OWNER/keegate-builds/git/tags/$TSHA" --jq .message 2>/dev/null || echo "lightweight")
+            REC=$(gh api "$BUILD/git/tags/$TSHA" --jq .message 2>/dev/null || echo lightweight)
             if [ "$REC" = "source=$XTH" ]; then
               echo "::warning::build for $XT already attempted against source $XTH and failed the gates — waiting for a source fix"
               exit 0
             fi
             echo "tag $XT exists but source moved ($REC -> $XTH) — retrying the build"
           fi
-          echo "pushing trigger tag to start the build leg"
-          git config user.name keegate-agent
-          git config user.email keegate-agent@users.noreply.github.com
-          git tag -f -a "$XT" -m "source=$XTH"
-          # a GITHUB_TOKEN push would NOT trigger a workflow run (Actions recursion
-          # guard), so push with the source PAT, whose events do trigger the build leg.
-          # -c clears the extraheader checkout@v4 persists for github.com URLs —
-          # otherwise git sends it instead of the URL credentials and the push
-          # authenticates as the workflow bot (event suppressed, build leg never starts)
-          git -c "http.https://github.com/.extraheader=" push -f "https://x-access-token:***@github.com/$SOURCE_OWNER/keegate-builds.git" "refs/tags/$XT"
+          # All tag plumbing goes through the REST API with the PAT (Bearer):
+          # git-over-HTTPS rejects this PAT as a password, and pushing via the
+          # persisted GITHUB_TOKEN would authenticate as github-actions and hit
+          # the Actions recursion guard (no trigger). API ref updates fire push
+          # events as the token owner, which does start the build leg.
+          echo "creating trigger tag via API to start the build leg"
+          HEADSHA=$(gh api "$BUILD/commits/main" --jq .sha)
+          TAGSHA=$(gh api "$BUILD/git/tags" -X POST \
+            -f tag="$XT" -f message="source=$XTH" -f object="$HEADSHA" -f type=commit \
+            -f 'tagger[name]=keegate-agent' -f 'tagger[email]=keegate-agent@users.noreply.github.com' \
+            -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --jq .sha)
+          gh api -X PUT "$BUILD/git/refs/tags/$XT" -f ref="$TAGSHA" -f force=true >/dev/null
   build:
     needs: [discover, discover-schedule]
     if: always() && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.poll == 'true')
