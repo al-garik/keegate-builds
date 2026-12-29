@@ -62,7 +62,12 @@ jobs:
             echo "tag $XT exists but source moved ($REC -> $XTH) — retrying the build"
           fi
           echo "pushing trigger tag to start the build leg"
-          git tag -f -a "$XT" -m "source=$XTH" && git push -f origin "$XT"   # triggers the build leg
+          git config user.name keegate-agent
+          git config user.email keegate-agent@users.noreply.github.com
+          git tag -f -a "$XT" -m "source=$XTH"
+          # a GITHUB_TOKEN push would NOT trigger a workflow run (Actions recursion
+          # guard), so push with the source PAT, whose events do trigger the build leg
+          git push -f "https://x-access-token:***@github.com/$SOURCE_OWNER/keegate-builds.git" "refs/tags/$XT"
   build:
     needs: [discover, discover-schedule]
     if: always() && github.event_name != 'schedule'
