@@ -69,8 +69,11 @@ jobs:
           git config user.email keegate-agent@users.noreply.github.com
           git tag -f -a "$XT" -m "source=$XTH"
           # a GITHUB_TOKEN push would NOT trigger a workflow run (Actions recursion
-          # guard), so push with the source PAT, whose events do trigger the build leg
-          git push -f "https://x-access-token:***@github.com/$SOURCE_OWNER/keegate-builds.git" "refs/tags/$XT"
+          # guard), so push with the source PAT, whose events do trigger the build leg.
+          # -c clears the extraheader checkout@v4 persists for github.com URLs —
+          # otherwise git sends it instead of the URL credentials and the push
+          # authenticates as the workflow bot (event suppressed, build leg never starts)
+          git -c "http.https://github.com/.extraheader=" push -f "https://x-access-token:***@github.com/$SOURCE_OWNER/keegate-builds.git" "refs/tags/$XT"
   build:
     needs: [discover, discover-schedule]
     if: always() && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.poll == 'true')
