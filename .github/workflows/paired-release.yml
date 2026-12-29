@@ -6,8 +6,10 @@ name: paired-release
 on:
   workflow_dispatch:
     inputs:
-      xray_tag:   { description: 'XTLS/Xray-core tag (e.g. v26.11.9)', required: true }
+      xray_tag:   { description: 'XTLS/Xray-core tag (e.g. v26.11.9); empty when poll=true', required: false }
       keegate_ref: { description: 'keegate source ref', required: false, default: 'main' }
+      poll:       { description: 'true = run the discovery leg now (same code as the daily schedule)', required: false, default: 'false' }
+      xt_override: { description: 'discovery rehearsal: pretend this is the latest XTLS tag', required: false, default: '' }
   push:
     tags: ['v*']
   repository_dispatch:
@@ -36,13 +38,14 @@ jobs:
     outputs: { skip: 'false' }
     steps: [{ run: echo passthrough }]
   discover-schedule:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.poll == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - env: { GH_TOKEN: '${{ secrets.GH_SOURCE_PAT }}' }
         run: |
-          XT=$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)
+          XT='${{ inputs.xt_override }}'   # empty in production; rehearsal knob only
+          XT=${XT:-$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)}
           XTH=$(gh api repos/$SOURCE_OWNER/$SOURCE_REPO/commits/main --jq .sha)
           echo "latest XTLS core release: $XT (source head: $XTH)"
           if gh release view "$XT" --repo $SOURCE_OWNER/keegate-builds >/dev/null 2>&1; then
@@ -70,7 +73,7 @@ jobs:
           git push -f "https://x-access-token:***@github.com/$SOURCE_OWNER/keegate-builds.git" "refs/tags/$XT"
   build:
     needs: [discover, discover-schedule]
-    if: always() && github.event_name != 'schedule'
+    if: always() && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.poll == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
